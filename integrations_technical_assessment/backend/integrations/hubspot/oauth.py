@@ -46,7 +46,10 @@ from redis_client import (
 async def authorize_hubspot(user_id: str, org_id: str) -> str:
     require_hubspot_credentials()
 
-    sid = new_state_id()
+    # The sid carries an org/user prefix so verify.py's scan_iter can find
+    # leaked replay-guard keys for cleanup. The token-urlsafe suffix is the
+    # actual entropy.
+    sid = f"{org_id}:{user_id}:{new_state_id()}"
     state_token = sign_state({
         "user_id": user_id,
         "org_id": org_id,

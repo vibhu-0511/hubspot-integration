@@ -13,13 +13,21 @@ Module map:
   health.py        get_hubspot_health (per-connection telemetry)
 """
 
-from integrations.hubspot.credentials import get_hubspot_credentials
+from integrations.hubspot._constants import API_BASE
+from integrations.hubspot.credentials import (
+    get_hubspot_credentials,
+    get_hubspot_credentials_internal,
+)
+from integrations.hubspot.health import get_hubspot_health
 from integrations.hubspot.items import get_items_hubspot
 from integrations.hubspot.oauth import authorize_hubspot, oauth2callback_hubspot
 
 __all__ = [
+    "API_BASE",
     "authorize_hubspot",
     "oauth2callback_hubspot",
     "get_hubspot_credentials",
+    "get_hubspot_credentials_internal",
     "get_items_hubspot",
+    "get_hubspot_health",
 ]

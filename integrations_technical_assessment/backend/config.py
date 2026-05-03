@@ -4,10 +4,20 @@ Source of truth for secrets and per-deployment knobs. Two reasons we don't
 read os.environ inline in each module:
   1. one place to grep for required env vars
   2. config.settings is import-cheap and unit-testable (override fields directly)
+
+Auto-loads `.env` from the working directory via python-dotenv so uvicorn,
+verify.py, and tests all see the same environment without per-runner
+--env-file flags.
 """
 
 import os
 from dataclasses import dataclass
+
+from dotenv import load_dotenv
+
+# Idempotent — safe to call from any import path. `override=False` keeps
+# real-environment vars winning over .env for prod / CI.
+load_dotenv(override=False)
 
 
 def _env(key: str, default: str = "") -> str:
@@ -33,6 +43,11 @@ class Settings:
 
 
 settings = Settings()
+
+
+def get_settings() -> Settings:
+    """Factory for tests/scripts that want a fresh read of os.environ."""
+    return Settings()
 
 
 def require_hubspot_credentials() -> tuple[str, str]:
