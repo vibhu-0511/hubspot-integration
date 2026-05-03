@@ -7,19 +7,24 @@ cursor.
 The object types live in `_OBJECT_SPECS` so adding a new type (tickets,
 products, line items) is a one-entry change — the fetch loop is generic.
 
-This commit uses sync `requests` to match the Notion/Airtable reference style.
-Commit 8 migrates the whole module to async httpx with retry + Retry-After.
+Async httpx with retry + Retry-After awareness via integrations/_http.
+Synthetic group parents are added so the UI can render Contacts → records
+like Airtable's Base → Table hierarchy.
 """
 
 import json
+import logging
 from datetime import datetime
 from typing import Any, Optional
 
-import requests
+import httpx
 from fastapi import HTTPException
 
+from integrations._http import APIError, request as http_request
 from integrations.hubspot._constants import API_BASE
 from integrations.integration_item import IntegrationItem
+
+log = logging.getLogger(__name__)
 
 # One row per HubSpot object type. Adding a new object means adding one entry.
 _OBJECT_SPECS = [
@@ -74,6 +79,8 @@ def create_integration_item_metadata_object(
     hub_id: Optional[int],
     url_template: str,
     name_fn,
+    parent_id: Optional[str] = None,
+    parent_name: Optional[str] = None,
 ) -> IntegrationItem:
     """Map one HubSpot CRM record to an IntegrationItem."""
     props = record.get("properties", {}) or {}
@@ -85,11 +92,19 @@ def create_integration_item_metadata_object(
         creation_time=_parse_dt(record.get("createdAt")),
         last_modified_time=_parse_dt(record.get("updatedAt")),
         url=url_template.format(hub_id=hub_id or "", id=record_id) if hub_id else None,
+        parent_id=parent_id,
+        parent_path_or_name=parent_name,
+        directory=False,
     )
 
 
+# Pluralization map — English "Company" -> "Companies", not "Companys".
+_PLURALS = {"Contact": "Contacts", "Company": "Companies", "Deal": "Deals"}
+
+
 async def get_items_hubspot(credentials) -> list[IntegrationItem]:
-    """Fetch contacts + companies + deals from HubSpot, return a flat list."""
+    """Fetch contacts + companies + deals from HubSpot, return a flat list
+    with synthetic group parents so the UI can render type-grouped trees."""
     creds = credentials if isinstance(credentials, dict) else json.loads(credentials)
     access_token = creds.get("access_token")
     if not access_token:
@@ -97,45 +112,66 @@ async def get_items_hubspot(credentials) -> list[IntegrationItem]:
     hub_id = creds.get("hub_id")
 
     items: list[IntegrationItem] = []
-    headers = {"Authorization": f"Bearer {access_token}"}
 
-    for spec in _OBJECT_SPECS:
-        after: Optional[str] = None
-        page = 0
-        while True:
-            params = {
-                "limit": _PAGE_SIZE,
-                "properties": ",".join(spec["properties"]),
-            }
-            if after:
-                params["after"] = after
-
-            resp = requests.get(
-                f"{API_BASE}{spec['path']}",
-                headers=headers,
-                params=params,
-                timeout=15,
-            )
-            if resp.status_code != 200:
-                # Missing scope shouldn't kill the entire fetch — skip this type.
-                break
-
-            payload = resp.json()
-            for record in payload.get("results", []):
-                items.append(
-                    create_integration_item_metadata_object(
-                        record,
-                        spec["type"],
-                        hub_id=hub_id,
-                        url_template=spec["url_template"],
-                        name_fn=spec["name_fn"],
-                    )
+    async with httpx.AsyncClient(
+        headers={"Authorization": f"Bearer {access_token}"}, timeout=15,
+    ) as client:
+        for spec in _OBJECT_SPECS:
+            # Synthetic group parent — Airtable Base -> Table style.
+            group_id = f"hubspot_group_{spec['type'].lower()}"
+            plural = _PLURALS.get(spec["type"], spec["type"] + "s")
+            items.append(
+                IntegrationItem(
+                    id=group_id,
+                    type=f"{spec['type']}Group",
+                    name=f"HubSpot {plural}",
+                    directory=True,
                 )
+            )
 
-            after = payload.get("paging", {}).get("next", {}).get("after")
-            page += 1
-            if not after or page >= _MAX_PAGES_PER_TYPE:
-                break
+            after: Optional[str] = None
+            page = 0
+            while True:
+                params = {
+                    "limit": _PAGE_SIZE,
+                    "properties": ",".join(spec["properties"]),
+                }
+                if after:
+                    params["after"] = after
+
+                try:
+                    resp = await http_request(
+                        client,
+                        "GET",
+                        f"{API_BASE}{spec['path']}",
+                        params=params,
+                    )
+                except APIError as exc:
+                    # Missing scope shouldn't kill the entire fetch — skip this type.
+                    log.warning(
+                        "Skipping %s (HubSpot %s): %s",
+                        spec["type"], exc.status, exc.body,
+                    )
+                    break
+
+                payload = resp.json()
+                for record in payload.get("results", []):
+                    items.append(
+                        create_integration_item_metadata_object(
+                            record,
+                            spec["type"],
+                            hub_id=hub_id,
+                            url_template=spec["url_template"],
+                            name_fn=spec["name_fn"],
+                            parent_id=group_id,
+                            parent_name=f"HubSpot {plural}",
+                        )
+                    )
+
+                after = payload.get("paging", {}).get("next", {}).get("after")
+                page += 1
+                if not after or page >= _MAX_PAGES_PER_TYPE:
+                    break
 
     print(f"[hubspot] fetched {len(items)} integration items")
     for item in items:

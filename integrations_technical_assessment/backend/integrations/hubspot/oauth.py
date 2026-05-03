@@ -1,23 +1,24 @@
-"""HubSpot OAuth handshake — Stage 2 (HMAC state + replay guard).
+"""HubSpot OAuth handshake — Stage 3 (async httpx + token introspection).
 
-Replaces the JSON-blob state pattern from commit 1 with:
-  * An HMAC-signed state token that the callback verifies statelessly.
-  * A single-use Redis replay-guard key — the callback atomically deletes
-    it; a second redemption returns 0 from DEL and is rejected.
+Replaces sync `requests` with the shared async retry/Retry-After client in
+integrations/_http.py. Also calls /oauth/v1/access-tokens/{token} on
+exchange to capture hub_id, scopes, and the user's email — surfaced by
+/health and used to build deep-link URLs in items.py.
 
-Credentials are still plaintext at this commit. Fernet encryption arrives
-in commit 6, async httpx in commit 8, postMessage handoff in commit 9.
+postMessage handoff in the callback HTML lands in commit 9; the close-only
+script stays here for now.
 """
 
-import json
 import time
+from typing import Any
 from urllib.parse import urlencode
 
-import requests
+import httpx
 from fastapi import HTTPException, Request
 from fastapi.responses import HTMLResponse
 
 from config import require_hubspot_credentials, settings
+from integrations._http import APIError, request as http_request
 from integrations._security import (
     encrypt_credentials,
     new_state_id,
@@ -28,6 +29,7 @@ from integrations.hubspot._constants import (
     AUTHORIZE_URL,
     CREDENTIALS_TTL_SECONDS,
     STATE_TTL_SECONDS,
+    TOKEN_INFO_URL,
     TOKEN_URL,
 )
 from integrations.hubspot._keys import credentials_key, state_replay_key
@@ -39,11 +41,6 @@ from redis_client import (
 
 
 async def authorize_hubspot(user_id: str, org_id: str) -> str:
-    """Build a HubSpot authorize URL with an HMAC-signed state token.
-
-    The state contains user_id, org_id, and a random sid. A SETNX key on
-    `hubspot_state_replay:{sid}` enforces single use — the callback
-    atomically deletes it as part of redemption."""
     require_hubspot_credentials()
 
     sid = new_state_id()
@@ -52,9 +49,6 @@ async def authorize_hubspot(user_id: str, org_id: str) -> str:
         "org_id": org_id,
         "sid": sid,
     })
-
-    # Replay guard. The state token alone is replayable until iat+max_age;
-    # the SETNX key makes it strictly single-use.
     await set_if_not_exists(state_replay_key(sid), "1", expire=STATE_TTL_SECONDS)
 
     params = {
@@ -66,9 +60,28 @@ async def authorize_hubspot(user_id: str, org_id: str) -> str:
     return f"{AUTHORIZE_URL}?{urlencode(params)}"
 
 
+async def _enrich(token_payload: dict[str, Any]) -> dict[str, Any]:
+    """Add expires_at_epoch (absolute) and look up hub_id via introspection."""
+    creds = dict(token_payload)
+    creds["expires_at_epoch"] = int(time.time()) + int(token_payload.get("expires_in", 1800))
+
+    access = token_payload.get("access_token")
+    if access:
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                resp = await http_request(client, "GET", f"{TOKEN_INFO_URL}/{access}")
+                info = resp.json()
+                creds["hub_id"] = info.get("hub_id")
+                creds["scopes"] = info.get("scopes", [])
+                creds["user_email"] = info.get("user")
+        except Exception:
+            # Introspection is non-critical — main flow still works without it.
+            pass
+
+    return creds
+
+
 async def oauth2callback_hubspot(request: Request):
-    """Verify state, atomically consume the replay guard, exchange code for
-    tokens, store credentials, close the popup."""
     if request.query_params.get("error"):
         raise HTTPException(
             status_code=400,
@@ -90,8 +103,6 @@ async def oauth2callback_hubspot(request: Request):
     org_id = state_payload["org_id"]
     sid = state_payload["sid"]
 
-    # DEL returns the count deleted. 0 means the replay guard was already
-    # gone — either redeemed or expired. Reject in either case.
     deleted = await redis_client.delete(state_replay_key(sid))
     if not deleted:
         raise HTTPException(
@@ -100,27 +111,28 @@ async def oauth2callback_hubspot(request: Request):
 
     client_id, client_secret = require_hubspot_credentials()
 
-    response = requests.post(
-        TOKEN_URL,
-        data={
-            "grant_type": "authorization_code",
-            "client_id": client_id,
-            "client_secret": client_secret,
-            "redirect_uri": settings.hubspot_redirect_uri,
-            "code": code,
-        },
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-        timeout=10,
-    )
-    if response.status_code != 200:
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            token_resp = await http_request(
+                client,
+                "POST",
+                TOKEN_URL,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                data={
+                    "grant_type": "authorization_code",
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "redirect_uri": settings.hubspot_redirect_uri,
+                    "code": code,
+                },
+            )
+    except APIError as exc:
         raise HTTPException(
             status_code=400,
-            detail=f"HubSpot rejected token exchange: {response.text}",
-        )
+            detail=f"HubSpot rejected token exchange: {exc.body}",
+        ) from exc
 
-    creds = response.json()
-    creds["expires_at_epoch"] = int(time.time()) + int(creds.get("expires_in", 1800))
-    # Encrypt before write — Redis only ever sees ciphertext.
+    creds = await _enrich(token_resp.json())
     await add_key_value_redis(
         credentials_key(org_id, user_id),
         encrypt_credentials(creds),

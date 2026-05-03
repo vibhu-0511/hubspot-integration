@@ -17,10 +17,11 @@ HTTP layer to async httpx + retry + Retry-After.
 import time
 from typing import Any
 
-import requests
+import httpx
 from fastapi import HTTPException
 
 from config import require_hubspot_credentials
+from integrations._http import APIError, request as http_request
 from integrations._security import decrypt_credentials, encrypt_credentials
 from integrations.hubspot._constants import (
     CREDENTIALS_TTL_SECONDS,
@@ -79,22 +80,25 @@ async def _refresh(user_id: str, org_id: str, creds: dict[str, Any]) -> dict[str
             return current
 
         client_id, client_secret = require_hubspot_credentials()
-        response = requests.post(
-            TOKEN_URL,
-            data={
-                "grant_type": "refresh_token",
-                "client_id": client_id,
-                "client_secret": client_secret,
-                "refresh_token": refresh_token,
-            },
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
-            timeout=10,
-        )
-        if response.status_code != 200:
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                response = await http_request(
+                    client,
+                    "POST",
+                    TOKEN_URL,
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    data={
+                        "grant_type": "refresh_token",
+                        "client_id": client_id,
+                        "client_secret": client_secret,
+                        "refresh_token": refresh_token,
+                    },
+                )
+        except APIError as exc:
             raise HTTPException(
                 status_code=400,
-                detail=f"HubSpot refresh failed: {response.text}",
-            )
+                detail=f"HubSpot refresh failed: {exc.body}",
+            ) from exc
 
         new = response.json()
         # Refresh response sometimes omits refresh_token — keep the prior one.
