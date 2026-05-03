@@ -1,9 +1,18 @@
+import json
+
 from fastapi import FastAPI, Form, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from integrations.airtable import authorize_airtable, get_items_airtable, oauth2callback_airtable, get_airtable_credentials
 from integrations.notion import authorize_notion, get_items_notion, oauth2callback_notion, get_notion_credentials
-from integrations.hubspot import authorize_hubspot, get_hubspot_credentials, get_items_hubspot, oauth2callback_hubspot
+from integrations.hubspot import (
+    authorize_hubspot,
+    get_hubspot_credentials,
+    get_hubspot_health,
+    get_items_hubspot,
+    oauth2callback_hubspot,
+)
+from integrations.hubspot_mcp import call_tool as mcp_call_tool, list_tools as mcp_list_tools
 
 app = FastAPI()
 
@@ -73,5 +82,35 @@ async def get_hubspot_credentials_integration(user_id: str = Form(...), org_id: 
     return await get_hubspot_credentials(user_id, org_id)
 
 @app.post('/integrations/hubspot/get_hubspot_items')
-async def load_slack_data_integration(credentials: str = Form(...)):
+async def load_hubspot_items_integration(credentials: str = Form(...)):
+    """Spec route name. /load below is an alias kept consistent with the
+    other providers so the React data-form can use a single URL pattern."""
     return await get_items_hubspot(credentials)
+
+@app.post('/integrations/hubspot/load')
+async def load_hubspot_items_alias(credentials: str = Form(...)):
+    return await get_items_hubspot(credentials)
+
+
+@app.post('/integrations/hubspot/health')
+async def hubspot_health(user_id: str = Form(...), org_id: str = Form(...)):
+    return await get_hubspot_health(user_id, org_id)
+
+
+@app.get('/integrations/hubspot/mcp/tools')
+async def hubspot_mcp_tools():
+    return mcp_list_tools()
+
+
+@app.post('/integrations/hubspot/mcp/call')
+async def hubspot_mcp_call(
+    user_id: str = Form(...),
+    org_id: str = Form(...),
+    tool: str = Form(...),
+    arguments: str = Form("{}"),
+):
+    try:
+        args = json.loads(arguments) if arguments else {}
+    except json.JSONDecodeError:
+        args = {}
+    return await mcp_call_tool(tool, args, user_id, org_id)
