@@ -18,6 +18,9 @@ DEFAULT_SCOPES = (
 # Refresh access tokens this many seconds before their hard expiry.
 REFRESH_BUFFER_SECONDS = 300
 
-# OAuth handshake artifacts are short-lived.
+# OAuth handshake artifacts.
 STATE_TTL_SECONDS = 600
-CREDENTIALS_TTL_SECONDS = 600
+
+# Credentials persist 24h: outlives access-token expiry so refresh has a
+# chance to run on demand. Refresh tokens themselves are long-lived.
+CREDENTIALS_TTL_SECONDS = 86400

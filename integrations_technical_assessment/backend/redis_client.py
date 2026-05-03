@@ -1,4 +1,8 @@
+import asyncio
 import os
+import secrets
+from contextlib import asynccontextmanager
+
 import redis.asyncio as redis
 from kombu.utils.url import safequote
 
@@ -23,3 +27,46 @@ async def set_if_not_exists(key, value, expire=None):
     OAuth state replay token) without a read-then-write race."""
     ok = await redis_client.set(key, value, nx=True, ex=expire)
     return bool(ok)
+
+
+# Lua so the unlock is atomic — only the holder of the lock (the one whose
+# token matches) deletes the key. Without this, a slow caller could release
+# a lock that's already been re-acquired by someone else.
+_UNLOCK_LUA = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+    return redis.call('del', KEYS[1])
+else
+    return 0
+end
+"""
+
+
+@asynccontextmanager
+async def redis_lock(key, timeout=30, retry_interval=0.1, retry_timeout=10):
+    """Distributed lock via SETNX — `async with redis_lock(key): ...`.
+
+    timeout         max seconds the lock is held (auto-expiry safety net)
+    retry_interval  poll cadence while waiting
+    retry_timeout   give up after this many seconds of waiting
+
+    The owner token guarantees that release() only deletes a lock we still
+    hold. If we time out, the lock auto-expires and another caller takes it.
+    """
+    token = secrets.token_urlsafe(16)
+    deadline = asyncio.get_event_loop().time() + retry_timeout
+
+    while True:
+        ok = await redis_client.set(key, token, nx=True, ex=timeout)
+        if ok:
+            break
+        if asyncio.get_event_loop().time() >= deadline:
+            raise TimeoutError(f"redis_lock({key}) timed out")
+        await asyncio.sleep(retry_interval)
+
+    try:
+        yield
+    finally:
+        try:
+            await redis_client.eval(_UNLOCK_LUA, 1, key, token)
+        except Exception:
+            pass  # lock will auto-expire
