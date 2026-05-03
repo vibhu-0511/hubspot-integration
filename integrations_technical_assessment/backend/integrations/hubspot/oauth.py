@@ -1,14 +1,17 @@
-"""HubSpot OAuth handshake — Stage 3 (async httpx + token introspection).
+"""HubSpot OAuth handshake — Stage 4 (postMessage handoff).
 
-Replaces sync `requests` with the shared async retry/Retry-After client in
-integrations/_http.py. Also calls /oauth/v1/access-tokens/{token} on
-exchange to capture hub_id, scopes, and the user's email — surfaced by
-/health and used to build deep-link URLs in items.py.
+The callback HTML now hands credentials off to the parent React app via
+window.opener.postMessage(...) before closing the popup. This eliminates
+the race where the user closes the popup before the backend writes the
+encrypted credentials to Redis — polling sees `popup.closed`, the parent
+calls /credentials, gets a 400. With postMessage, the order is guaranteed:
+write credentials, post message, close window.
 
-postMessage handoff in the callback HTML lands in commit 9; the close-only
-script stays here for now.
+The frontend (hubspot.js) keeps the popup-closed polling as a fallback
+for environments where COOP headers strip window.opener.
 """
 
+import json
 import time
 from typing import Any
 from urllib.parse import urlencode
@@ -139,11 +142,23 @@ async def oauth2callback_hubspot(request: Request):
         expire=CREDENTIALS_TTL_SECONDS,
     )
 
-    close_window_script = """
-    <html>
-        <script>
-            window.close();
-        </script>
-    </html>
-    """
-    return HTMLResponse(content=close_window_script)
+    target_origin = settings.frontend_origin
+    html = f"""<!doctype html>
+<html><head><title>HubSpot connected</title></head>
+<body>
+<script>
+(function () {{
+  try {{
+    if (window.opener) {{
+      window.opener.postMessage(
+        {{ source: "vectorshift-oauth", provider: "hubspot", status: "ok" }},
+        {json.dumps(target_origin)}
+      );
+    }}
+  }} catch (e) {{ /* fall through to close */ }}
+  window.close();
+}})();
+</script>
+<p>HubSpot connected — you can close this window.</p>
+</body></html>"""
+    return HTMLResponse(content=html)
