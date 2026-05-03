@@ -15,3 +15,11 @@ async def get_value_redis(key):
 
 async def delete_key_redis(key):
     await redis_client.delete(key)
+
+
+async def set_if_not_exists(key, value, expire=None):
+    """SET NX EX — atomic single-shot key. Returns True if the key was set,
+    False if it already existed. Used to enforce single-use guards (e.g. an
+    OAuth state replay token) without a read-then-write race."""
+    ok = await redis_client.set(key, value, nx=True, ex=expire)
+    return bool(ok)

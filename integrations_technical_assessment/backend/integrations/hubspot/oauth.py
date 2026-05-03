@@ -1,83 +1,69 @@
-"""HubSpot OAuth handshake — Stage 1.
+"""HubSpot OAuth handshake — Stage 2 (HMAC state + replay guard).
 
-This is the Notion/Airtable-shaped version of the flow:
-  * State is a JSON blob with a random nonce + (user_id, org_id), stored
-    in Redis under hubspot_state:{org_id}:{user_id} so the callback can
-    verify the nonce.
-  * Credentials are stored plaintext.
-  * HTTP calls use sync `requests`.
+Replaces the JSON-blob state pattern from commit 1 with:
+  * An HMAC-signed state token that the callback verifies statelessly.
+  * A single-use Redis replay-guard key — the callback atomically deletes
+    it; a second redemption returns 0 from DEL and is rejected.
 
-Later commits replace each piece:
-  commit 5  HMAC-signed state + Redis replay guard
-  commit 6  Fernet token vault
-  commit 7  auto refresh under a Redis distributed lock
-  commit 8  async httpx with retry + Retry-After
-  commit 9  postMessage handoff in the callback HTML
-
-This file is intentionally close to `notion.py` so the diff at each later
-commit is reviewable in isolation.
+Credentials are still plaintext at this commit. Fernet encryption arrives
+in commit 6, async httpx in commit 8, postMessage handoff in commit 9.
 """
 
 import json
-import os
-import secrets
+import time
 from urllib.parse import urlencode
 
 import requests
 from fastapi import HTTPException, Request
 from fastapi.responses import HTMLResponse
 
+from config import require_hubspot_credentials, settings
+from integrations._security import new_state_id, sign_state, verify_state
 from integrations.hubspot._constants import (
     AUTHORIZE_URL,
     CREDENTIALS_TTL_SECONDS,
-    DEFAULT_SCOPES,
     STATE_TTL_SECONDS,
     TOKEN_URL,
 )
-from integrations.hubspot._keys import credentials_key, state_key
+from integrations.hubspot._keys import credentials_key, state_replay_key
 from redis_client import (
     add_key_value_redis,
-    delete_key_redis,
-    get_value_redis,
+    redis_client,
+    set_if_not_exists,
 )
-
-CLIENT_ID = os.environ.get("HUBSPOT_CLIENT_ID", "")
-CLIENT_SECRET = os.environ.get("HUBSPOT_CLIENT_SECRET", "")
-REDIRECT_URI = os.environ.get(
-    "HUBSPOT_REDIRECT_URI",
-    "http://localhost:8000/integrations/hubspot/oauth2callback",
-)
-SCOPES = os.environ.get("HUBSPOT_SCOPES", DEFAULT_SCOPES)
 
 
 async def authorize_hubspot(user_id: str, org_id: str) -> str:
-    """Build the HubSpot authorize URL and stash a verifiable state in Redis.
+    """Build a HubSpot authorize URL with an HMAC-signed state token.
 
-    The state we send out on the wire is the entire JSON blob — the callback
-    decodes it, then cross-checks the nonce against the Redis copy."""
-    state_data = {
-        "state": secrets.token_urlsafe(32),
+    The state contains user_id, org_id, and a random sid. A SETNX key on
+    `hubspot_state_replay:{sid}` enforces single use — the callback
+    atomically deletes it as part of redemption."""
+    require_hubspot_credentials()
+
+    sid = new_state_id()
+    state_token = sign_state({
         "user_id": user_id,
         "org_id": org_id,
-    }
-    encoded_state = json.dumps(state_data)
-    await add_key_value_redis(
-        state_key(org_id, user_id),
-        encoded_state,
-        expire=STATE_TTL_SECONDS,
-    )
+        "sid": sid,
+    })
+
+    # Replay guard. The state token alone is replayable until iat+max_age;
+    # the SETNX key makes it strictly single-use.
+    await set_if_not_exists(state_replay_key(sid), "1", expire=STATE_TTL_SECONDS)
 
     params = {
-        "client_id": CLIENT_ID,
-        "redirect_uri": REDIRECT_URI,
-        "scope": SCOPES,
-        "state": encoded_state,
+        "client_id": settings.hubspot_client_id,
+        "redirect_uri": settings.hubspot_redirect_uri,
+        "scope": settings.hubspot_scopes,
+        "state": state_token,
     }
     return f"{AUTHORIZE_URL}?{urlencode(params)}"
 
 
 async def oauth2callback_hubspot(request: Request):
-    """Verify state, exchange code for tokens, store credentials, close popup."""
+    """Verify state, atomically consume the replay guard, exchange code for
+    tokens, store credentials, close the popup."""
     if request.query_params.get("error"):
         raise HTTPException(
             status_code=400,
@@ -86,37 +72,36 @@ async def oauth2callback_hubspot(request: Request):
         )
 
     code = request.query_params.get("code")
-    encoded_state = request.query_params.get("state")
-    if not code or not encoded_state:
+    state_token = request.query_params.get("state")
+    if not code or not state_token:
         raise HTTPException(status_code=400, detail="Missing code or state")
 
     try:
-        state_data = json.loads(encoded_state)
-    except json.JSONDecodeError as exc:
-        raise HTTPException(status_code=400, detail="Malformed state") from exc
+        state_payload = verify_state(state_token)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid state: {exc}") from exc
 
-    nonce = state_data.get("state")
-    user_id = state_data.get("user_id")
-    org_id = state_data.get("org_id")
-    if not (nonce and user_id and org_id):
-        raise HTTPException(status_code=400, detail="Incomplete state payload")
+    user_id = state_payload["user_id"]
+    org_id = state_payload["org_id"]
+    sid = state_payload["sid"]
 
-    saved = await get_value_redis(state_key(org_id, user_id))
-    if not saved:
-        raise HTTPException(status_code=400, detail="State expired or unknown")
-    saved_text = saved.decode() if isinstance(saved, (bytes, bytearray)) else saved
-    if json.loads(saved_text).get("state") != nonce:
-        raise HTTPException(status_code=400, detail="State does not match")
+    # DEL returns the count deleted. 0 means the replay guard was already
+    # gone — either redeemed or expired. Reject in either case.
+    deleted = await redis_client.delete(state_replay_key(sid))
+    if not deleted:
+        raise HTTPException(
+            status_code=400, detail="State already redeemed or expired"
+        )
 
-    # HubSpot's token endpoint takes form-encoded client_id + client_secret in
-    # the body (no PKCE, no Basic auth — different from Airtable).
+    client_id, client_secret = require_hubspot_credentials()
+
     response = requests.post(
         TOKEN_URL,
         data={
             "grant_type": "authorization_code",
-            "client_id": CLIENT_ID,
-            "client_secret": CLIENT_SECRET,
-            "redirect_uri": REDIRECT_URI,
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "redirect_uri": settings.hubspot_redirect_uri,
             "code": code,
         },
         headers={"Content-Type": "application/x-www-form-urlencoded"},
@@ -129,12 +114,12 @@ async def oauth2callback_hubspot(request: Request):
         )
 
     creds = response.json()
+    creds["expires_at_epoch"] = int(time.time()) + int(creds.get("expires_in", 1800))
     await add_key_value_redis(
         credentials_key(org_id, user_id),
         json.dumps(creds),
         expire=CREDENTIALS_TTL_SECONDS,
     )
-    await delete_key_redis(state_key(org_id, user_id))
 
     close_window_script = """
     <html>
