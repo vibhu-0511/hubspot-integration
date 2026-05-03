@@ -1,8 +1,12 @@
-"""Cross-cutting security primitives — Stage 1 (state signing).
+"""Cross-cutting security primitives — HMAC state + Fernet token vault.
 
-Currently only the HMAC state machinery lives here. Commit 6 adds a Fernet
-TokenVault to the same module so all "things that need cryptographic key
-material" live in one place.
+Two responsibilities, one module:
+  * sign_state / verify_state — opaque HMAC-signed OAuth state tokens
+  * encrypt_credentials / decrypt_credentials — Fernet (AES) at-rest
+    encryption for OAuth credentials before they hit Redis
+
+Both depend on key material from environment via config.py — keeping the
+crypto code in one place simplifies key rotation later.
 """
 
 import base64
@@ -13,7 +17,9 @@ import secrets
 import time
 from typing import Any
 
-from config import require_state_secret
+from cryptography.fernet import Fernet, InvalidToken
+
+from config import require_state_secret, settings
 
 _STATE_VERSION = "v1"
 _STATE_MAX_AGE_SECONDS = 600
@@ -74,3 +80,40 @@ def _padded(value: str) -> bytes:
 def new_state_id() -> str:
     """Random ID used as the Redis replay-guard key."""
     return secrets.token_urlsafe(16)
+
+
+# ---------------------------------------------------------------------------
+# Fernet token vault
+# ---------------------------------------------------------------------------
+
+_FERNET: Fernet | None = None
+
+
+def _fernet() -> Fernet:
+    """Lazy singleton — surfaces a clear error if TOKEN_ENCRYPTION_KEY isn't
+    configured rather than failing on the first encrypt call."""
+    global _FERNET
+    if _FERNET is None:
+        key = settings.token_encryption_key
+        if not key:
+            raise RuntimeError(
+                "TOKEN_ENCRYPTION_KEY not configured. Generate with: "
+                "python -c \"from cryptography.fernet import Fernet; "
+                "print(Fernet.generate_key().decode())\""
+            )
+        _FERNET = Fernet(key.encode() if isinstance(key, str) else key)
+    return _FERNET
+
+
+def encrypt_credentials(creds: dict[str, Any]) -> str:
+    """Serialize and encrypt a credentials dict for at-rest storage."""
+    return _fernet().encrypt(json.dumps(creds).encode()).decode()
+
+
+def decrypt_credentials(token: str) -> dict[str, Any]:
+    """Inverse of encrypt_credentials. Raises ValueError on tampering."""
+    try:
+        plaintext = _fernet().decrypt(token.encode())
+    except InvalidToken as exc:
+        raise ValueError("Credentials decryption failed (key rotated or tampered)") from exc
+    return json.loads(plaintext.decode())

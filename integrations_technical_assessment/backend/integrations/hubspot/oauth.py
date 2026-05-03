@@ -18,7 +18,12 @@ from fastapi import HTTPException, Request
 from fastapi.responses import HTMLResponse
 
 from config import require_hubspot_credentials, settings
-from integrations._security import new_state_id, sign_state, verify_state
+from integrations._security import (
+    encrypt_credentials,
+    new_state_id,
+    sign_state,
+    verify_state,
+)
 from integrations.hubspot._constants import (
     AUTHORIZE_URL,
     CREDENTIALS_TTL_SECONDS,
@@ -115,9 +120,10 @@ async def oauth2callback_hubspot(request: Request):
 
     creds = response.json()
     creds["expires_at_epoch"] = int(time.time()) + int(creds.get("expires_in", 1800))
+    # Encrypt before write — Redis only ever sees ciphertext.
     await add_key_value_redis(
         credentials_key(org_id, user_id),
-        json.dumps(creds),
+        encrypt_credentials(creds),
         expire=CREDENTIALS_TTL_SECONDS,
     )
 
