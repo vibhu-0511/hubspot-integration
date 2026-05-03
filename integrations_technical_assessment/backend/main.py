@@ -73,5 +73,11 @@ async def get_hubspot_credentials_integration(user_id: str = Form(...), org_id: 
     return await get_hubspot_credentials(user_id, org_id)
 
 @app.post('/integrations/hubspot/get_hubspot_items')
-async def load_slack_data_integration(credentials: str = Form(...)):
+async def load_hubspot_items_integration(credentials: str = Form(...)):
+    """Spec route name. /load below is an alias kept consistent with the
+    other providers so the React data-form can use a single URL pattern."""
+    return await get_items_hubspot(credentials)
+
+@app.post('/integrations/hubspot/load')
+async def load_hubspot_items_alias(credentials: str = Form(...)):
     return await get_items_hubspot(credentials)
